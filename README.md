@@ -19,9 +19,10 @@ Ready-made builds are on the
 | `RustyDxf-windows-x64.zip` | Windows, 64-bit |
 | `RustyDxf-linux-x64.tar.gz` | Linux, x86-64 |
 
-The macOS app is ad-hoc signed, not notarized: on first launch macOS will block
-it until you allow it in System Settings → Privacy & Security (or right-click
-the app → Open).
+The macOS app in a release is signed with a Developer ID and notarized by
+Apple: unzip it and open it. (Builds from the GitHub workflow alone are only
+ad-hoc signed; macOS blocks those until you allow them in System Settings →
+Privacy & Security.)
 
 ## Build
 
