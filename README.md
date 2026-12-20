@@ -76,7 +76,8 @@ It needs a notarytool profile in the keychain (`NOTARY_PROFILE`, default
 and uploads three artifacts: a universal macOS app bundle, a Windows x64
 `rustydxf.exe` and a Linux x64 binary. Given a tag
 (`gh workflow run build.yml -f tag=v0.1.0`) it also publishes them as a GitHub
-release.
+release. `-f mac=arm64` builds the macOS app for Apple silicon only
+(`RustyDxf-macos-arm64.zip`, about half the size) instead of the universal one.
 
 The macOS app is signed with the Developer ID and notarized when the
 repository has these secrets: `MACOS_CERT_P12` (the certificate exported as

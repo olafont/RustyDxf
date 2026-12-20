@@ -3,6 +3,7 @@ name: Build
 # Manual only: run it from the Actions tab or with
 #   gh workflow run build.yml                  (build and upload artifacts)
 #   gh workflow run build.yml -f tag=v0.1.0    (also publish a GitHub release)
+#   gh workflow run build.yml -f mac=arm64     (macOS app for Apple silicon only)
 on:
   workflow_dispatch:
     inputs:
@@ -10,6 +11,11 @@ on:
         description: "Release tag to publish (for example v0.1.0). Leave empty to only build."
         required: false
         default: ""
+      mac:
+        description: "macOS app: universal (Apple silicon and Intel) or arm64 (Apple silicon only)."
+        type: choice
+        options: [universal, arm64]
+        default: universal
 
 permissions:
   contents: read
@@ -19,9 +25,11 @@ env:
 
 jobs:
   macos:
-    name: macOS (universal)
+    name: macOS (${{ inputs.mac || 'universal' }})
+    # An Apple silicon runner: a build without --universal is arm64.
     runs-on: macos-latest
     env:
+      MAC: ${{ inputs.mac || 'universal' }}
       # Sign with the Developer ID and notarize when the secrets are set
       # (MACOS_CERT_P12, MACOS_CERT_PASSWORD, NOTARY_KEY_P8, NOTARY_KEY_ID,
       # and NOTARY_ISSUER_ID for a team key); otherwise sign ad hoc.
@@ -51,28 +59,34 @@ jobs:
           rm "$RUNNER_TEMP/cert.p12"
           printf '%s' "$KEY_P8" > "$RUNNER_TEMP/notary.p8"
           security find-identity -v -p codesigning "$KEYCHAIN"
-      - name: Build the universal app bundle
+      - name: Build the app bundle
         env:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
+          args=()
+          [ "$MAC" = universal ] && args+=(--universal)
           if [ "$NOTARIZE" = true ]; then
-            NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8" cargo xtask bundle --universal --notarize
+            NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8" cargo xtask bundle "${args[@]}" --notarize
           else
-            cargo xtask bundle --universal
+            cargo xtask bundle "${args[@]}"
           fi
       - name: Check architectures
-        run: lipo -archs dist/RustyDxf.app/Contents/MacOS/rustydxf
+        run: |
+          archs="$(lipo -archs dist/RustyDxf.app/Contents/MacOS/rustydxf)"
+          echo "$archs"
+          if [ "$MAC" = universal ]; then want="x86_64 arm64"; else want="arm64"; fi
+          [ "$archs" = "$want" ] || { echo "expected: $want"; exit 1; }
       - name: Package
         run: |
           cp README.md LICENSE dist/
           cd dist
           ditto -c -k --keepParent RustyDxf.app RustyDxf.app.zip
-          zip RustyDxf-macos-universal.zip RustyDxf.app.zip README.md LICENSE
+          zip "RustyDxf-macos-$MAC.zip" RustyDxf.app.zip README.md LICENSE
       - uses: actions/upload-artifact@v7
         with:
-          name: RustyDxf-macos-universal
-          path: dist/RustyDxf-macos-universal.zip
+          name: RustyDxf-macos-${{ env.MAC }}
+          path: dist/RustyDxf-macos-${{ env.MAC }}.zip
           if-no-files-found: error
       - name: Remove the signing keychain and the notary key
         if: always() && env.NOTARIZE == 'true'
