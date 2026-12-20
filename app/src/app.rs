@@ -4,15 +4,18 @@
 //! The viewer application: document state, background loading, the camera,
 //! input handling and the IPC jobs coming from other RustyDxf processes.
 
+use crate::commands::Cmd;
 use crate::gpu;
 use crate::ipc::{self, Request, Response, ViewerState};
 use crate::settings::{Settings, Theme};
+use crate::theme;
+use crate::ui::{VIEW_INSET_BOTTOM, VIEW_INSET_TOP};
 use egui::{Color32, Key, KeyboardShortcut, Modifiers, PointerButton, Sense};
 use rustydxf_core::brand;
 use rustydxf_core::camera::Camera;
 use rustydxf_core::geom::{BBox, Vec2, vec2};
 use rustydxf_core::model::{Drawing, HAlign, VAlign, text_corners};
-use rustydxf_core::render::{BACKGROUND_DARK, BACKGROUND_LIGHT, ViewUniform};
+use rustydxf_core::render::ViewUniform;
 use rustydxf_core::tessellate::{Mesh, TessellateOptions, TextItem, tessellate};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +25,11 @@ use std::time::{Duration, Instant};
 pub const OPEN_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 pub const CLOSE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
 pub const PREFS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+pub const SEARCH_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
+pub const FIND_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+
+/// One step of the zoom buttons and keys.
+const ZOOM_STEP: f64 = 1.25;
 
 /// Most text labels drawn in one frame.
 const MAX_TEXTS_PER_FRAME: usize = 4000;
@@ -30,17 +38,19 @@ const MIN_TEXT_POINTS: f32 = 2.5;
 /// Ratio of font size to cap height for egui's default proportional font.
 const FONT_SIZE_PER_CAP_HEIGHT: f32 = 1.45;
 
-pub fn accent() -> Color32 {
-    Color32::from_rgb(brand::ACCENT[0], brand::ACCENT[1], brand::ACCENT[2])
-}
-
+/// A drawing open in a tab.
 pub struct Document {
+    /// Names the drawing's GPU buffers.
+    pub id: u64,
     pub drawing: Arc<Drawing>,
     pub texts: Vec<TextItem>,
     /// Origin of the GPU buffers (see `Mesh::origin`).
     pub origin: Vec2,
     pub visible: Vec<bool>,
     visible_shared: Arc<[bool]>,
+    /// Camera in screen points (not physical pixels).
+    camera: Camera,
+    fit_requested: bool,
 }
 
 impl Document {
@@ -54,6 +64,30 @@ impl Document {
     pub fn set_all_visible(&mut self, on: bool) {
         self.visible.iter_mut().for_each(|v| *v = on);
         self.visible_shared = self.visible.clone().into();
+    }
+
+    pub fn invert_visible(&mut self) {
+        self.visible.iter_mut().for_each(|v| *v = !*v);
+        self.visible_shared = self.visible.clone().into();
+    }
+
+    /// Show the layers as the file stores them.
+    pub fn reset_visible(&mut self) {
+        self.visible = self
+            .drawing
+            .layers
+            .iter()
+            .map(|l| l.visible_by_default())
+            .collect();
+        self.visible_shared = self.visible.clone().into();
+    }
+
+    pub fn all_visible(&self) -> bool {
+        self.visible.iter().all(|v| *v)
+    }
+
+    pub fn zoom(&self) -> f64 {
+        self.camera.zoom
     }
 
     /// Show exactly the named layers (case-insensitive).
@@ -86,17 +120,19 @@ struct Loading {
 }
 
 pub struct ViewerApp {
-    pub doc: Option<Document>,
+    /// The open drawings, in tab order.
+    pub docs: Vec<Document>,
+    /// The tab shown; `None` is the start page.
+    pub active: Option<usize>,
+    next_doc_id: u64,
     loading: Option<Loading>,
-    /// Camera in screen points (not physical pixels).
-    camera: Camera,
     /// Size of the drawing area in points, as of the last frame.
     view_size: (f64, f64),
-    fit_requested: bool,
+    /// The drawing area on screen, as of the last frame.
+    pub view_rect: egui::Rect,
     pub cursor_world: Option<Vec2>,
-    pub show_layers: bool,
-    pub show_about: bool,
-    pub show_prefs: bool,
+    /// State of the window's chrome (panels, ribbon, dialogs).
+    pub chrome: crate::ui::Chrome,
     pub settings: Settings,
     /// Why the last attempt to save the preferences failed, if it did.
     pub settings_error: Option<String>,
@@ -107,15 +143,15 @@ pub struct ViewerApp {
     ipc_server: Option<ipc::Server>,
     /// The macOS menu bar; `None` where the in-window menu is used.
     native_menu: Option<crate::platform::NativeMenu>,
+    /// The traffic lights, moved down into the window bar (macOS).
+    traffic_lights: crate::platform::TrafficLights,
 }
 
 impl ViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>) -> Self {
         let settings = Settings::load();
-        cc.egui_ctx.all_styles_mut(|style| {
-            style.visuals.selection.bg_fill = accent().gamma_multiply(0.55);
-            style.visuals.hyperlink_color = accent();
-        });
+        theme::install_fonts(&cc.egui_ctx);
+        theme::install_style(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, settings.theme);
 
         if let Some(rs) = &cc.wgpu_render_state {
@@ -137,15 +173,14 @@ impl ViewerApp {
         crate::platform::register_repaint(cc.egui_ctx.clone());
 
         let mut app = ViewerApp {
-            doc: None,
+            docs: Vec::new(),
+            active: None,
+            next_doc_id: 1,
             loading: None,
-            camera: Camera::default(),
             view_size: (0.0, 0.0),
-            fit_requested: false,
+            view_rect: egui::Rect::NOTHING,
             cursor_world: None,
-            show_layers: true,
-            show_about: false,
-            show_prefs: false,
+            chrome: crate::ui::Chrome::new(&cc.egui_ctx),
             settings,
             settings_error: None,
             error: None,
@@ -154,6 +189,7 @@ impl ViewerApp {
             ipc_jobs,
             ipc_server,
             native_menu: crate::platform::NativeMenu::install(&cc.egui_ctx),
+            traffic_lights: Default::default(),
         };
         if let Some(path) = initial.into_iter().next_back() {
             app.open(&cc.egui_ctx, path, PendingView::default(), None);
@@ -177,12 +213,111 @@ impl ViewerApp {
         self.loading.as_ref().map(|l| file_name(&l.path))
     }
 
-    pub fn zoom(&self) -> f64 {
-        self.camera.zoom
+    /// The drawing in the active tab.
+    pub fn doc(&self) -> Option<&Document> {
+        self.active.and_then(|i| self.docs.get(i))
     }
 
-    pub fn request_fit(&mut self) {
-        self.fit_requested = true;
+    pub fn doc_mut(&mut self) -> Option<&mut Document> {
+        self.active.and_then(|i| self.docs.get_mut(i))
+    }
+
+    /// Whether `cmd` can run now.
+    pub fn enabled(&self, cmd: Cmd) -> bool {
+        !cmd.needs_document() || self.doc().is_some()
+    }
+
+    /// Whether `cmd` is a switch that is currently on.
+    pub fn checked(&self, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::ToggleBrowser => self.chrome.show_browser,
+            Cmd::ThemeLight => self.settings.theme == Theme::Light,
+            Cmd::ThemeDark => self.settings.theme == Theme::Dark,
+            Cmd::ThemeSystem => self.settings.theme == Theme::System,
+            _ => false,
+        }
+    }
+
+    /// Run a command from the ribbon, a menu, the search or a shortcut.
+    pub fn run(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        if !self.enabled(cmd) {
+            return;
+        }
+        match cmd {
+            Cmd::Open => self.open_dialog(ctx),
+            Cmd::Close => {
+                if let Some(index) = self.active {
+                    self.close_document(ctx, index);
+                }
+            }
+            Cmd::Home => self.activate(ctx, None),
+            Cmd::Settings => self.chrome.show_prefs = true,
+            Cmd::About => self.chrome.show_about = true,
+            Cmd::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::SearchCommands => self.chrome.focus_search = true,
+            Cmd::Fit => self.fit(false),
+            Cmd::FitAll => self.fit(true),
+            Cmd::ZoomIn => self.zoom_by(ZOOM_STEP),
+            Cmd::ZoomOut => self.zoom_by(1.0 / ZOOM_STEP),
+            Cmd::ToggleBrowser => self.chrome.show_browser = !self.chrome.show_browser,
+            Cmd::ResetPanels => {
+                self.chrome.browser_offset = egui::Vec2::ZERO;
+                self.chrome.browser_collapsed = false;
+                self.chrome.show_browser = true;
+            }
+            Cmd::ThemeLight => self.set_theme(ctx, Theme::Light),
+            Cmd::ThemeDark => self.set_theme(ctx, Theme::Dark),
+            Cmd::ThemeSystem => self.set_theme(ctx, Theme::System),
+            Cmd::LayersAll => self.with_doc(|d| d.set_all_visible(true)),
+            Cmd::LayersNone => self.with_doc(|d| d.set_all_visible(false)),
+            Cmd::LayersInvert => self.with_doc(Document::invert_visible),
+            Cmd::LayersReset => self.with_doc(Document::reset_visible),
+            Cmd::Properties => self.chrome.show_properties = true,
+            Cmd::FindText => {
+                self.chrome.show_find = true;
+                self.chrome.focus_find = true;
+            }
+            Cmd::CopyPath => {
+                let path = self.doc().and_then(|d| d.drawing.path.clone());
+                if let Some(path) = path {
+                    ctx.copy_text(path.display().to_string());
+                    self.say("File path copied to the clipboard");
+                }
+            }
+            Cmd::CopyMcpConfig => self.copy_mcp_config(ctx),
+            Cmd::CopyClaudeCommand => match crate::mcp::claude_code_command() {
+                Ok(command) => {
+                    ctx.copy_text(command);
+                    self.say("Claude Code command copied to the clipboard");
+                }
+                Err(e) => self.error = Some(format!("Cannot build the command: {e}")),
+            },
+        }
+    }
+
+    fn with_doc(&mut self, change: impl FnOnce(&mut Document)) {
+        if let Some(doc) = self.doc_mut() {
+            change(doc);
+        }
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, theme: Theme) {
+        if self.settings.theme != theme {
+            self.settings.theme = theme;
+            self.settings_changed(ctx);
+        }
+    }
+
+    /// Show a short message at the bottom of the view.
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+
+    /// Switch to a tab, or to the start page.
+    pub fn activate(&mut self, ctx: &egui::Context, index: Option<usize>) {
+        self.active = index.filter(|i| *i < self.docs.len());
+        let name = self.doc().map(|d| d.drawing.file_name());
+        set_title(ctx, name.as_deref());
     }
 
     pub fn open_dialog(&mut self, ctx: &egui::Context) {
@@ -242,21 +377,101 @@ impl ViewerApp {
         });
     }
 
-    pub fn close_document(&mut self, ctx: &egui::Context) {
-        self.doc = None;
-        self.error = None;
-        if let Some(rs) = &self.render_state {
-            gpu::set_mesh(rs, None);
+    /// Close the tab at `index`.
+    pub fn close_document(&mut self, ctx: &egui::Context, index: usize) {
+        if index >= self.docs.len() {
+            return;
         }
-        set_title(ctx, None);
+        let doc = self.docs.remove(index);
+        if let Some(rs) = &self.render_state {
+            gpu::remove_mesh(rs, doc.id);
+        }
+        self.error = None;
+        let next = match self.active {
+            Some(active) if active == index => {
+                // The neighbour takes its place; the start page when none is left.
+                (!self.docs.is_empty()).then(|| index.min(self.docs.len() - 1))
+            }
+            Some(active) if active > index => Some(active - 1),
+            other => other,
+        };
+        self.activate(ctx, next);
     }
 
-    fn fit(&mut self) {
-        let Some(doc) = &self.doc else { return };
-        let bbox =
-            rustydxf_core::query::visible_extents(&doc.drawing, &doc.visible).or(doc.drawing.bbox);
-        if let Some(b) = bbox {
-            self.camera = Camera::fit(&b, self.effective_view_size(), 0.04);
+    /// Frame the active drawing: its visible layers, or all of it.
+    fn fit(&mut self, all_layers: bool) {
+        let Some(doc) = self.doc() else { return };
+        let visible = if all_layers {
+            None
+        } else {
+            rustydxf_core::query::visible_extents(&doc.drawing, &doc.visible)
+        };
+        let camera = visible.or(doc.drawing.bbox).map(|b| self.framed(&b, 0.04));
+        if let Some(doc) = self.doc_mut() {
+            if let Some(camera) = camera {
+                doc.camera = camera;
+            }
+            doc.fit_requested = false;
+        }
+    }
+
+    /// The part of the drawing area the floating cards leave free, as
+    /// (top, height) in points from the top of the area.
+    fn free_band(&self) -> (f64, f64) {
+        let (_, h) = self.effective_view_size();
+        let free = h - (VIEW_INSET_TOP + VIEW_INSET_BOTTOM) as f64;
+        if free >= 80.0 {
+            (VIEW_INSET_TOP as f64, free)
+        } else {
+            (0.0, h)
+        }
+    }
+
+    /// A camera that frames `bbox` in the free part of the drawing area.
+    fn framed(&self, bbox: &BBox, margin: f64) -> Camera {
+        let (w, h) = self.effective_view_size();
+        let (top, free) = self.free_band();
+        let mut camera = Camera::fit(bbox, (w, free), margin);
+        // `fit` centres in the whole area; move to the middle of the band.
+        camera.pan(vec2(0.0, top + free / 2.0 - h / 2.0));
+        camera
+    }
+
+    /// The world rectangle seen in the free part of the drawing area.
+    fn visible_world(&self, camera: &Camera) -> BBox {
+        let size = self.effective_view_size();
+        let (top, free) = self.free_band();
+        BBox::from_corners(
+            camera.screen_to_world(vec2(0.0, top), size),
+            camera.screen_to_world(vec2(size.0, top + free), size),
+        )
+    }
+
+    fn zoom_by(&mut self, factor: f64) {
+        let size = self.effective_view_size();
+        let (top, free) = self.free_band();
+        let anchor = vec2(size.0 / 2.0, top + free / 2.0);
+        if let Some(doc) = self.doc_mut() {
+            doc.camera.zoom_about(anchor, factor, size);
+        }
+    }
+
+    /// Centre the view on a point, at a zoom where `height` (in drawing
+    /// units) is comfortable to read.
+    pub fn show_point(&mut self, at: [f64; 2], height: f64) {
+        let reach = if height.is_finite() && height > 0.0 {
+            height * 12.0
+        } else {
+            10.0
+        };
+        let bbox = BBox::from_corners(
+            vec2(at[0] - reach, at[1] - reach),
+            vec2(at[0] + reach, at[1] + reach),
+        );
+        let camera = self.framed(&bbox, 0.0);
+        if let Some(doc) = self.doc_mut() {
+            doc.camera = camera;
+            doc.fit_requested = false;
         }
     }
 
@@ -271,12 +486,13 @@ impl ViewerApp {
     fn state(&self) -> ViewerState {
         let mut s = ViewerState {
             loading: self.loading.is_some(),
-            zoom: self.camera.zoom,
+            zoom: Camera::default().zoom,
             ..Default::default()
         };
-        if let Some(doc) = &self.doc {
+        if let Some(doc) = self.doc() {
+            s.zoom = doc.camera.zoom;
             s.file = doc.drawing.path.as_ref().map(|p| p.display().to_string());
-            let b = self.camera.visible_bbox(self.effective_view_size());
+            let b = self.visible_world(&doc.camera);
             s.viewport_bbox = Some([b.min.x, b.min.y, b.max.x, b.max.y]);
             for (layer, visible) in doc.drawing.layers.iter().zip(&doc.visible) {
                 if *visible {
@@ -292,18 +508,31 @@ impl ViewerApp {
     }
 
     fn apply_view(&mut self, view: &PendingView) {
-        if let (Some(names), Some(doc)) = (&view.layers, &mut self.doc) {
+        if let (Some(names), Some(doc)) = (&view.layers, self.doc_mut()) {
             doc.show_only(names);
         }
         match view.bbox {
             Some([x0, y0, x1, y1]) if [x0, y0, x1, y1].iter().all(|v| v.is_finite()) => {
                 let b = BBox::from_corners(vec2(x0, y0), vec2(x1, y1));
-                self.camera = Camera::fit(&b, self.effective_view_size(), 0.0);
-                self.fit_requested = false;
+                let camera = self.framed(&b, 0.0);
+                if let Some(doc) = self.doc_mut() {
+                    doc.camera = camera;
+                    doc.fit_requested = false;
+                }
             }
-            _ if view.layers.is_some() => self.fit_requested = true,
+            _ if view.layers.is_some() => self.fit(false),
             _ => {}
         }
+    }
+
+    /// The tab showing `path`, if it is open.
+    fn tab_of(&self, path: &Path) -> Option<usize> {
+        self.docs.iter().position(|d| {
+            d.drawing
+                .path
+                .as_deref()
+                .is_some_and(|open| same_file(open, path))
+        })
     }
 
     fn finish_loading(&mut self, ctx: &egui::Context) {
@@ -324,8 +553,10 @@ impl ViewerApp {
                     loaded.drawing.entities.len(),
                     loading.started.elapsed()
                 );
+                let id = self.next_doc_id;
+                self.next_doc_id += 1;
                 if let Some(rs) = &self.render_state {
-                    gpu::set_mesh(rs, Some(&loaded.mesh));
+                    gpu::set_mesh(rs, id, &loaded.mesh);
                 }
                 let visible: Vec<bool> = loaded
                     .drawing
@@ -333,21 +564,36 @@ impl ViewerApp {
                     .iter()
                     .map(|l| l.visible_by_default())
                     .collect();
-                set_title(ctx, Some(&loaded.drawing.file_name()));
-                self.doc = Some(Document {
+                let doc = Document {
+                    id,
                     visible_shared: visible.clone().into(),
                     visible,
                     origin: loaded.mesh.origin,
                     texts: loaded.mesh.texts,
                     drawing: Arc::new(loaded.drawing),
-                });
+                    camera: Camera::default(),
+                    fit_requested: true,
+                };
+                // A file that is already open is reloaded in its own tab.
+                let index = match self.tab_of(&loading.path) {
+                    Some(index) => {
+                        let old = std::mem::replace(&mut self.docs[index], doc);
+                        if let Some(rs) = &self.render_state {
+                            gpu::remove_mesh(rs, old.id);
+                        }
+                        index
+                    }
+                    None => {
+                        self.docs.push(doc);
+                        self.docs.len() - 1
+                    }
+                };
+                self.activate(ctx, Some(index));
                 self.error = None;
-                self.fit_requested = true;
-                self.apply_view(&loading.view);
-                if self.fit_requested && self.view_size.0 >= 1.0 {
-                    self.fit();
-                    self.fit_requested = false;
+                if self.view_size.0 >= 1.0 {
+                    self.fit(false);
                 }
+                self.apply_view(&loading.view);
                 let state = self.state();
                 for r in loading.replies {
                     let _ = r.send(Response::ok(Some(state.clone())));
@@ -389,19 +635,15 @@ impl ViewerApp {
                     focus_window(ctx);
                     let path = PathBuf::from(path);
                     let view = PendingView { layers, bbox };
-                    let already_open = self.loading.is_none()
-                        && self
-                            .doc
-                            .as_ref()
-                            .and_then(|d| d.drawing.path.as_deref())
-                            .is_some_and(|open| same_file(open, &path));
-                    if already_open {
-                        // Same file: just adjust the view.
+                    let open_tab = if self.loading.is_none() {
+                        self.tab_of(&path)
+                    } else {
+                        None
+                    };
+                    if let Some(index) = open_tab {
+                        // Already open: show its tab and adjust the view.
+                        self.activate(ctx, Some(index));
                         self.apply_view(&view);
-                        if self.fit_requested {
-                            self.fit();
-                            self.fit_requested = false;
-                        }
                         let _ = job.reply.send(Response::ok(Some(self.state())));
                     } else {
                         self.open(ctx, path, view, Some(job.reply));
@@ -418,17 +660,17 @@ impl ViewerApp {
         };
         for action in menu.take_actions() {
             match action {
-                MenuAction::About => self.show_about = true,
-                MenuAction::Preferences => self.show_prefs = true,
-                MenuAction::Open => self.open_dialog(ctx),
+                MenuAction::About => self.run(ctx, Cmd::About),
+                MenuAction::Preferences => self.run(ctx, Cmd::Settings),
+                MenuAction::Open => self.run(ctx, Cmd::Open),
                 MenuAction::Close => self.close_document_or_window(ctx),
-                MenuAction::ZoomExtents => self.request_fit(),
-                MenuAction::ToggleLayers => self.show_layers = !self.show_layers,
-                MenuAction::CopyMcpConfig => self.copy_mcp_config(ctx),
+                MenuAction::ZoomExtents => self.run(ctx, Cmd::Fit),
+                MenuAction::ToggleLayers => self.run(ctx, Cmd::ToggleBrowser),
+                MenuAction::CopyMcpConfig => self.run(ctx, Cmd::CopyMcpConfig),
             }
         }
         if let Some(menu) = &self.native_menu {
-            menu.sync(self.doc.is_some(), self.show_layers);
+            menu.sync(self.doc().is_some(), self.chrome.show_browser);
         }
     }
 
@@ -436,40 +678,64 @@ impl ViewerApp {
         match crate::mcp::client_config_json() {
             Ok(json) => {
                 ctx.copy_text(json);
-                self.toast = Some(("MCP config copied to the clipboard".into(), Instant::now()));
+                self.say("MCP config copied to the clipboard");
             }
             Err(e) => self.error = Some(format!("Cannot build the MCP config: {e}")),
         }
     }
 
     fn close_document_or_window(&mut self, ctx: &egui::Context) {
-        if self.doc.is_some() {
-            self.close_document(ctx);
+        if let Some(index) = self.active {
+            self.close_document(ctx, index);
         } else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let (open, close, prefs, fit) = ctx.input_mut(|i| {
+        let (open, close, prefs, search, find) = ctx.input_mut(|i| {
             (
                 i.consume_shortcut(&OPEN_SHORTCUT),
                 i.consume_shortcut(&CLOSE_SHORTCUT),
                 i.consume_shortcut(&PREFS_SHORTCUT),
-                i.modifiers.is_none() && i.key_pressed(Key::F),
+                i.consume_shortcut(&SEARCH_SHORTCUT),
+                i.consume_shortcut(&FIND_SHORTCUT),
             )
         });
         if open {
-            self.open_dialog(ctx);
+            self.run(ctx, Cmd::Open);
         }
         if prefs {
-            self.show_prefs = true;
+            self.run(ctx, Cmd::Settings);
         }
         if close {
             self.close_document_or_window(ctx);
         }
-        if fit && !ctx.egui_wants_keyboard_input() {
-            self.fit_requested = true;
+        if search {
+            self.run(ctx, Cmd::SearchCommands);
+        }
+        if find {
+            self.run(ctx, Cmd::FindText);
+        }
+        // Plain keys, unless a text field is being typed in.
+        if !ctx.egui_wants_keyboard_input() {
+            let (fit, zoom_in, zoom_out) = ctx.input(|i| {
+                let plain = i.modifiers.is_none() || i.modifiers.shift_only();
+                (
+                    i.modifiers.is_none() && i.key_pressed(Key::F),
+                    plain && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
+                    i.modifiers.is_none() && i.key_pressed(Key::Minus),
+                )
+            });
+            if fit {
+                self.run(ctx, Cmd::Fit);
+            }
+            if zoom_in {
+                self.run(ctx, Cmd::ZoomIn);
+            }
+            if zoom_out {
+                self.run(ctx, Cmd::ZoomOut);
+            }
         }
     }
 
@@ -493,25 +759,24 @@ impl ViewerApp {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let size = (rect.width() as f64, rect.height() as f64);
-        let resized = self.view_size != size;
         self.view_size = size;
+        self.view_rect = rect;
         if size.0 < 1.0 || size.1 < 1.0 {
             return;
         }
-        if self.fit_requested || (resized && self.camera == Camera::default()) {
-            self.fit();
-            self.fit_requested = false;
+        if self.doc().is_some_and(|d| d.fit_requested) {
+            self.fit(false);
         }
 
         self.navigate(ui, &response, rect);
 
         let painter = ui.painter_at(rect);
-        if let Some(doc) = &self.doc {
+        if let Some(doc) = self.doc() {
             // Geometry: one paint callback; only the view uniform changes.
             let ppp = ui.ctx().pixels_per_point() as f64;
             let px_camera = Camera {
-                center: self.camera.center,
-                zoom: self.camera.zoom * ppp,
+                center: doc.camera.center,
+                zoom: doc.camera.zoom * ppp,
             };
             let view = ViewUniform::new(
                 &px_camera,
@@ -523,48 +788,44 @@ impl ViewerApp {
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 gpu::DrawCallback {
+                    doc: doc.id,
                     view,
                     visible: doc.visible_shared.clone(),
                 },
             ));
             self.paint_texts(&painter, rect, doc);
         } else if self.loading.is_none() {
-            self.paint_welcome(&painter, rect);
+            crate::ui::start_page(self, ui, self.free_rect(rect));
         }
 
+        let palette = theme::of(ui);
         if let Some(loading) = &self.loading {
-            let center = rect.center();
-            egui::Spinner::new().size(36.0).color(accent()).paint_at(
-                ui,
-                egui::Rect::from_center_size(center, egui::vec2(36.0, 36.0)),
-            );
+            let center = self.free_rect(rect).center();
+            egui::Spinner::new()
+                .size(32.0)
+                .color(palette.accent)
+                .paint_at(
+                    ui,
+                    egui::Rect::from_center_size(center, egui::vec2(32.0, 32.0)),
+                );
             painter.text(
-                center + egui::vec2(0.0, 36.0),
+                center + egui::vec2(0.0, 34.0),
                 egui::Align2::CENTER_CENTER,
                 format!("Loading {}…", file_name(&loading.path)),
-                egui::FontId::proportional(14.0),
-                ui.visuals().text_color(),
+                theme::regular(theme::MEDIUM),
+                palette.text,
             );
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
+    }
 
-        // Drag-and-drop hint.
-        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
-            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(140));
-            painter.rect_stroke(
-                rect.shrink(12.0),
-                8.0,
-                egui::Stroke::new(2.0, accent()),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Drop a DXF file to open it",
-                egui::FontId::proportional(20.0),
-                Color32::WHITE,
-            );
-        }
+    /// The part of the drawing area `rect` left free by the floating cards.
+    fn free_rect(&self, rect: egui::Rect) -> egui::Rect {
+        let (top, free) = self.free_band();
+        egui::Rect::from_min_size(
+            rect.left_top() + egui::vec2(0.0, top as f32),
+            egui::vec2(rect.width(), free as f32),
+        )
     }
 
     fn navigate(&mut self, ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) {
@@ -572,10 +833,12 @@ impl ViewerApp {
         let to_local = |p: egui::Pos2| vec2((p.x - rect.left()) as f64, (p.y - rect.top()) as f64);
 
         let hover = response.hover_pos();
-        self.cursor_world = hover.map(|p| self.camera.screen_to_world(to_local(p), size));
-        if self.doc.is_none() {
+        let Some(index) = self.active.filter(|i| *i < self.docs.len()) else {
+            self.cursor_world = None;
             return;
-        }
+        };
+        let camera = &mut self.docs[index].camera;
+        self.cursor_world = hover.map(|p| camera.screen_to_world(to_local(p), size));
 
         // Drag to pan: middle button, space + drag, or a plain primary drag.
         let space = ui.input(|i| i.key_down(Key::Space));
@@ -584,7 +847,7 @@ impl ViewerApp {
             || (space && response.dragged())
         {
             let d = response.drag_delta();
-            self.camera.pan(vec2(d.x as f64, d.y as f64));
+            camera.pan(vec2(d.x as f64, d.y as f64));
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if space && response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -596,7 +859,7 @@ impl ViewerApp {
         // Pinch gestures and ctrl/cmd + scroll arrive as a zoom factor.
         let zoom = ui.input(|i| i.zoom_delta());
         if zoom != 1.0 {
-            self.camera.zoom_about(anchor, zoom as f64, size);
+            camera.zoom_about(anchor, zoom as f64, size);
         }
 
         // A mouse wheel (line/page units) zooms around the cursor; a
@@ -626,10 +889,10 @@ impl ViewerApp {
         });
         if wheel != 0.0 {
             let factor = (wheel as f64 * 0.18).clamp(-2.0, 2.0).exp();
-            self.camera.zoom_about(anchor, factor, size);
+            camera.zoom_about(anchor, factor, size);
         }
         if pan != egui::Vec2::ZERO {
-            self.camera.pan(vec2(pan.x as f64, pan.y as f64));
+            camera.pan(vec2(pan.x as f64, pan.y as f64));
         }
     }
 
@@ -637,7 +900,7 @@ impl ViewerApp {
     /// match the drawing. Fonts are approximate.
     fn paint_texts(&self, painter: &egui::Painter, rect: egui::Rect, doc: &Document) {
         let size = self.view_size;
-        let view = self.camera.visible_bbox(size);
+        let view = doc.camera.visible_bbox(size);
         let dark = painter.ctx().global_style().visuals.dark_mode;
         let mut drawn = 0;
         for item in &doc.texts {
@@ -650,7 +913,7 @@ impl ViewerApp {
                 continue;
             }
             let t = &item.text;
-            let cap_points = (t.height * self.camera.zoom) as f32;
+            let cap_points = (t.height * doc.camera.zoom) as f32;
             if cap_points < MIN_TEXT_POINTS {
                 continue;
             }
@@ -668,11 +931,8 @@ impl ViewerApp {
             let rgb = item.color.display_rgb(dark);
             let color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
             let font_size = (cap_points * FONT_SIZE_PER_CAP_HEIGHT).min(2000.0);
-            let galley = painter.layout_no_wrap(
-                t.content.clone(),
-                egui::FontId::proportional(font_size),
-                color,
-            );
+            let galley =
+                painter.layout_no_wrap(t.content.clone(), theme::drawing_font(font_size), color);
             let gs = galley.size();
             // Anchor inside the unrotated galley (y down).
             let ax = match t.halign {
@@ -691,34 +951,12 @@ impl ViewerApp {
             let angle = -(t.rotation as f32);
             let (s, c) = angle.sin_cos();
             let offset = egui::vec2(ax * c - ay * s, ax * s + ay * c);
-            let p = self.camera.world_to_screen(t.pos, size);
+            let p = doc.camera.world_to_screen(t.pos, size);
             let anchor = egui::pos2(rect.left() + p.x as f32, rect.top() + p.y as f32);
             painter.add(egui::Shape::Text(
                 egui::epaint::TextShape::new(anchor - offset, galley, color).with_angle(angle),
             ));
         }
-    }
-
-    fn paint_welcome(&self, painter: &egui::Painter, rect: egui::Rect) {
-        let center = rect.center();
-        painter.text(
-            center - egui::vec2(0.0, 18.0),
-            egui::Align2::CENTER_CENTER,
-            brand::PRODUCT_NAME,
-            egui::FontId::proportional(30.0),
-            accent(),
-        );
-        let hint = format!(
-            "Drop a .dxf file here, or press {} to open one",
-            painter.ctx().format_shortcut(&OPEN_SHORTCUT)
-        );
-        painter.text(
-            center + egui::vec2(0.0, 16.0),
-            egui::Align2::CENTER_CENTER,
-            hint,
-            egui::FontId::proportional(14.0),
-            painter.ctx().global_style().visuals.weak_text_color(),
-        );
     }
 }
 
@@ -733,46 +971,28 @@ impl eframe::App for ViewerApp {
         self.finish_loading(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.traffic_lights.place(frame);
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
 
         self.handle_menu(&ctx);
-        if self.native_menu.is_none() {
-            crate::ui::menu_bar(self, ui);
-        }
-        crate::ui::status_bar(self, ui);
-        crate::ui::layers_panel(self, ui);
 
-        let bg = canvas_background(ui.visuals().dark_mode);
-        let bg = Color32::from_rgb(bg[0], bg[1], bg[2]);
+        // The window bar, then the view under it, edge to edge. Everything
+        // else floats over the view as cards.
+        crate::ui::window_bar(self, ui);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(bg))
+            .frame(egui::Frame::new().fill(theme::of(ui).view))
             .show(ui, |ui| self.viewport(ui));
-
-        crate::ui::about_window(self, &ctx);
-        crate::ui::preferences_window(self, &ctx);
+        crate::ui::cards(self, &ctx);
+        crate::ui::dialogs(self, &ctx);
+        crate::ui::drop_hint(self, &ctx);
         crate::ui::toast(self, &ctx);
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        let c = canvas_background(visuals.dark_mode);
-        [
-            c[0] as f32 / 255.0,
-            c[1] as f32 / 255.0,
-            c[2] as f32 / 255.0,
-            1.0,
-        ]
-    }
-}
-
-/// Drawing-area background for the current theme.
-pub fn canvas_background(dark: bool) -> [u8; 3] {
-    if dark {
-        BACKGROUND_DARK
-    } else {
-        BACKGROUND_LIGHT
+        egui::Rgba::from(theme::palette(visuals.dark_mode).view).to_array()
     }
 }
 

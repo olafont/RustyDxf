@@ -8,6 +8,8 @@
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "macos")]
+mod traffic_lights;
 #[cfg(windows)]
 pub mod windows;
 
@@ -53,6 +55,18 @@ pub enum MenuAction {
 
 #[cfg(target_os = "macos")]
 pub use macos::NativeMenu;
+#[cfg(target_os = "macos")]
+pub use traffic_lights::TrafficLights;
+
+/// The OS draws its own title bar elsewhere: nothing to place.
+#[cfg(not(target_os = "macos"))]
+#[derive(Default)]
+pub struct TrafficLights;
+
+#[cfg(not(target_os = "macos"))]
+impl TrafficLights {
+    pub fn place(&mut self, _frame: &eframe::Frame) {}
+}
 
 /// Platforms without a native menu bar use the in-window one instead.
 #[cfg(not(target_os = "macos"))]

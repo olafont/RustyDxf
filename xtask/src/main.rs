@@ -5,7 +5,18 @@
 //!
 //! ```text
 //! cargo xtask icons              # render assets/icon.svg into every icon file
-//! cargo xtask bundle [--debug] [--universal]   # build dist/RustyDxf.app (macOS)
+//! cargo xtask bundle [--debug] [--universal] [--notarize]
+//!                                # build dist/RustyDxf.app (macOS)
+//! ```
+//!
+//! `--notarize` signs with a Developer ID certificate (hardened runtime),
+//! has Apple notarize the app, staples the ticket and writes
+//! `dist/RustyDxf-macos.zip`. It needs the certificate in the keychain
+//! (`CODESIGN_IDENTITY`, default "Developer ID Application") and a notarytool
+//! profile (`NOTARY_PROFILE`, default "rustytext"), made once with:
+//!
+//! ```text
+//! xcrun notarytool store-credentials <profile> --apple-id <id> --team-id <team>
 //! ```
 
 mod icon;
@@ -25,9 +36,10 @@ fn main() -> Result<()> {
             &root,
             args.iter().any(|a| a == "--debug"),
             args.iter().any(|a| a == "--universal"),
+            args.iter().any(|a| a == "--notarize"),
         ),
         _ => {
-            eprintln!("usage: cargo xtask <icons | bundle [--debug] [--universal]>");
+            eprintln!("usage: cargo xtask <icons | bundle [--debug] [--universal] [--notarize]>");
             std::process::exit(2);
         }
     }
@@ -43,7 +55,7 @@ fn workspace_root() -> PathBuf {
 /// Both macOS architectures, for `--universal`.
 const MAC_TARGETS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
 
-fn bundle(root: &Path, debug: bool, universal: bool) -> Result<()> {
+fn bundle(root: &Path, debug: bool, universal: bool, notarize: bool) -> Result<()> {
     if !cfg!(target_os = "macos") {
         bail!("`cargo xtask bundle` builds a macOS .app and must run on macOS");
     }
@@ -115,16 +127,20 @@ fn bundle(root: &Path, debug: bool, universal: bool) -> Result<()> {
     fs::write(app.join("Contents/Info.plist"), info_plist())?;
     fs::write(app.join("Contents/PkgInfo"), "APPL????")?;
 
-    // Ad-hoc signature: required for the bundle to launch on Apple silicon
-    // once its contents changed, and enough for local use.
-    let signed = Command::new("codesign")
-        .args(["--force", "--deep", "--sign", "-"])
-        .arg(&app)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !signed {
-        eprintln!("warning: ad-hoc codesign failed; the app may not launch on Apple silicon");
+    if notarize {
+        sign_and_notarize(root, &app)?;
+    } else {
+        // Ad-hoc signature: required for the bundle to launch on Apple
+        // silicon once its contents changed, and enough for local use.
+        let signed = Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&app)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !signed {
+            eprintln!("warning: ad-hoc codesign failed; the app may not launch on Apple silicon");
+        }
     }
 
     println!("bundle created: {}", app.display());
@@ -132,6 +148,78 @@ fn bundle(root: &Path, debug: bool, universal: bool) -> Result<()> {
         "register as the default .dxf app with:\n  {} --register",
         macos.join("rustydxf").display()
     );
+    Ok(())
+}
+
+/// Run a command and fail with `what` if it does not succeed.
+fn run(cmd: &mut Command, what: &str) -> Result<()> {
+    if !cmd
+        .status()
+        .with_context(|| format!("running {what}"))?
+        .success()
+    {
+        bail!("{what} failed");
+    }
+    Ok(())
+}
+
+/// Sign with the Developer ID certificate, have Apple notarize the app,
+/// staple the ticket, and zip the stapled app for distribution.
+fn sign_and_notarize(root: &Path, app: &Path) -> Result<()> {
+    let identity = std::env::var("CODESIGN_IDENTITY")
+        .unwrap_or_else(|_| "Developer ID Application".to_owned());
+    let profile = std::env::var("NOTARY_PROFILE").unwrap_or_else(|_| "rustytext".to_owned());
+    run(
+        Command::new("codesign")
+            .args(["--force", "--options", "runtime", "--timestamp", "--sign"])
+            .arg(&identity)
+            .arg(app),
+        "codesign",
+    )?;
+    run(
+        Command::new("codesign")
+            .args(["--verify", "--strict", "--verbose=2"])
+            .arg(app),
+        "codesign --verify",
+    )?;
+
+    // Apple checks a zip of the app; the ticket it issues is then stapled to
+    // the app itself, and the stapled app is zipped again for distribution.
+    let zip = root
+        .join("dist")
+        .join(format!("{}-macos.zip", brand::PRODUCT_NAME));
+    let ditto = |zip: &Path| -> Result<()> {
+        if zip.exists() {
+            fs::remove_file(zip)?;
+        }
+        run(
+            Command::new("ditto")
+                .args(["-c", "-k", "--keepParent"])
+                .arg(app)
+                .arg(zip),
+            "ditto",
+        )
+    };
+    ditto(&zip)?;
+    run(
+        Command::new("xcrun")
+            .args(["notarytool", "submit"])
+            .arg(&zip)
+            .args(["--keychain-profile", &profile, "--wait"]),
+        "notarytool submit",
+    )?;
+    run(
+        Command::new("xcrun").args(["stapler", "staple"]).arg(app),
+        "stapler staple",
+    )?;
+    run(
+        Command::new("spctl")
+            .args(["--assess", "--type", "execute", "--verbose=2"])
+            .arg(app),
+        "spctl --assess",
+    )?;
+    ditto(&zip)?;
+    println!("notarized: {}", zip.display());
     Ok(())
 }
 

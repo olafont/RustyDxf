@@ -7,18 +7,21 @@
 // and `--register` need standard streams; GUI mode detaches from the console.
 
 mod app;
+mod commands;
 mod gpu;
+mod icons;
 mod ipc;
 mod mcp;
 mod platform;
 mod settings;
+mod theme;
 mod ui;
 
 use anyhow::{Context, Result};
 use rustydxf_core::brand;
 use std::path::PathBuf;
 
-const ICON_PNG: &[u8] = include_bytes!("../../assets/icon-256.png");
+pub(crate) const ICON_PNG: &[u8] = include_bytes!("../../assets/icon-256.png");
 
 const USAGE: &str = "\
 Usage:
@@ -172,9 +175,18 @@ fn run_gui(files: Vec<PathBuf>) -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(brand::PRODUCT_NAME)
         .with_app_id(brand::APP_ID)
-        .with_inner_size([1200.0, 800.0])
-        .with_min_inner_size([480.0, 320.0])
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([760.0, 480.0])
         .with_drag_and_drop(true);
+    // The app draws its own bar in place of the title bar. On macOS the
+    // content runs under a transparent title bar, which keeps the traffic
+    // lights; elsewhere the OS frame stays (see the README).
+    if cfg!(target_os = "macos") {
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(false);
+    }
     match eframe::icon_data::from_png_bytes(ICON_PNG) {
         Ok(icon) => viewport = viewport.with_icon(icon),
         Err(e) => log::warn!("cannot decode the window icon: {e}"),

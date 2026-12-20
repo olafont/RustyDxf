@@ -57,6 +57,19 @@ Regenerate it (plus binary and R2000 variants) with
 Render tests are skipped on machines with no GPU adapter unless
 `RUSTYDXF_REQUIRE_GPU=1` is set.
 
+### Signed and notarized macOS build
+
+```sh
+cargo xtask bundle --universal --notarize
+```
+
+builds `dist/RustyDxf.app`, signs it with the Developer ID certificate in the
+keychain (hardened runtime), has Apple notarize it, staples the ticket and
+writes `dist/RustyDxf-macos.zip`, which opens on any Mac without a warning.
+It needs a notarytool profile in the keychain (`NOTARY_PROFILE`, default
+`rustytext`; make one with `xcrun notarytool store-credentials`). Without
+`--notarize` the bundle is only ad-hoc signed.
+
 ### Release builds on GitHub
 
 `.github/workflows/build.yml` is started by hand (Actions tab, or
@@ -81,16 +94,43 @@ rustydxf --mcp-config                  print the MCP client config for this inst
 |---|---|
 | Zoom about the cursor | Mouse wheel, trackpad pinch |
 | Pan | Middle-drag, Space + drag, left-drag, trackpad two-finger scroll |
+| Zoom in / out | `+` / `-`, or the view toolbar |
 | Zoom to extents | `F` |
-| Open / close | Cmd/Ctrl+O, Cmd/Ctrl+W, or drop a file on the window |
+| Open / close a drawing | Cmd/Ctrl+O, Cmd/Ctrl+W, or drop a file on the window |
+| Search commands | Cmd/Ctrl+K |
+| Find text in the drawing | Cmd/Ctrl+F |
+
+### The window
+
+The drawing fills the window under a dark bar; everything else floats over it
+as cards.
+
+- **Window bar**: logo and name, Home (the start page), the `File` and `Help`
+  menus, an Open button, then one tab per open drawing (× or middle-click
+  closes a tab, + opens a file). At the right: the MCP indicator (green while
+  a client is connected), Settings, About and the version.
+- **Ribbon**: every command that acts on the drawing, in the tabs `View`,
+  `Layers`, `Inspect` and `MCP`. The ⌄ next to a group's name opens its less
+  used commands. `Search commands` finds a command by name.
+- **Browser** (left): the drawing and its layers as a tree, each row with an
+  eye to show or hide it. Drag the grip to move the panel, ⌃ collapses it.
+- **Bottom bar**: file, entity and layer counts, units, entities that were
+  not drawn, and the pointer's coordinates. Above it, a small toolbar with
+  zoom, fit, the theme and the browser switch.
+- **Inspect › Properties** lists the file's version, units, extents and
+  entity counts; **Find Text** searches TEXT / MTEXT and zooms to a result.
+
+The interface is set in IBM Plex Sans and IBM Plex Mono, bundled from
+`assets/fonts/ibm-plex` under the SIL Open Font License 1.1 (see `OFL.txt`
+there).
 
 ### Settings
 
-**Settings…** (Cmd/Ctrl+,; in the RustyDxf menu on macOS, the File menu elsewhere) holds:
+**Settings…** (Cmd/Ctrl+,; the ⚙ in the window bar, or the File menu) holds:
 
 | Setting | Effect |
 |---|---|
-| Theme | System (default), Dark or Light. On the light theme the drawing area is white and color 7 is drawn black |
+| Theme | System (default), Dark or Light. On the light theme the drawing area is pale grey-blue and color 7 is drawn black |
 | Let MCP clients control this window | Turns `show_in_viewer` and `get_viewer_state` on or off. The file-reading tools always work |
 | Let show_in_viewer start RustyDxf | Whether the tool may launch the viewer when it is not running |
 | Default render_png background | Used when the MCP client does not pass `background` |
@@ -102,8 +142,9 @@ JSON or the `claude mcp add` command. Changes are saved immediately to
 `~/Library/Application Support/dev.art-tech.rustydxf/`), and the MCP server
 reads them on each tool call, so nothing needs restarting.
 
-On macOS the commands live in the native menu bar (RustyDxf, File, View,
-Window, Help); on Windows and Linux in a menu bar inside the window.
+On macOS the window bar replaces the title bar (the traffic lights stay) and
+the native menu bar is kept as well (RustyDxf, File, View, Window, Help). On
+Windows and Linux the OS title bar stays above the window bar.
 
 Only one viewer window runs at a time: starting `rustydxf file.dxf` again hands
 the file to the running window.
@@ -205,7 +246,7 @@ and `render_png` (its optional `output_path` writes a file).
 
 The live tools talk to the window over a local socket (Unix domain socket in a
 `0700` directory with a `0600` socket; on Windows a named pipe restricted to the
-current user). The status bar shows **MCP live** while a client is connected.
+current user). The **MCP** pill in the window bar turns green while a client is connected.
 
 Two environment variables help with testing and headless hosts:
 `RUSTYDXF_INSTANCE=name` uses a separate IPC endpoint, and
@@ -241,7 +282,7 @@ npx @modelcontextprotocol/inspector target/release/rustydxf --mcp   # browser UI
 | HATCH | Solid fills are filled (gradients as a solid fill in their first color); pattern hatches draw the boundary only |
 | DIMENSION | Drawn from its anonymous block |
 | SOLID, TRACE, 3DFACE, LEADER | Yes |
-| Everything else | Skipped and counted by type in the status bar and in `open_dxf` |
+| Everything else | Skipped and counted by type in the bottom bar and in `open_dxf` |
 
 Colors: full ACI table, BYLAYER, BYBLOCK and true color. ACI 7 is white on a
 dark background and black on a light one. Layers that are off or frozen start

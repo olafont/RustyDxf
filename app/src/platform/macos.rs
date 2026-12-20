@@ -287,7 +287,7 @@ impl NativeMenu {
         let file_menu = Submenu::with_items("File", true, &[&open, &close])?;
 
         let zoom_extents = MenuItem::with_id("fit", "Zoom to Extents", false, None);
-        let layers = CheckMenuItem::with_id("layers", "Layers Panel", true, true, None);
+        let layers = CheckMenuItem::with_id("layers", "Browser", true, true, None);
         let view_menu = Submenu::with_items(
             "View",
             true,
