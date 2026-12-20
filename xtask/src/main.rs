@@ -13,7 +13,9 @@
 //! has Apple notarize the app, staples the ticket and writes
 //! `dist/RustyDxf-macos.zip`. It needs the certificate in the keychain
 //! (`CODESIGN_IDENTITY`, default "Developer ID Application") and a notarytool
-//! profile (`NOTARY_PROFILE`, default "rustytext"), made once with:
+//! profile (`NOTARY_PROFILE`, default "rustytext"), or an App Store Connect
+//! API key (`NOTARY_KEY_PATH`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID`; see
+//! `notary_credentials`). Make the profile once with:
 //!
 //! ```text
 //! xcrun notarytool store-credentials <profile> --apple-id <id> --team-id <team>
@@ -163,12 +165,29 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// How notarytool logs in to Apple. An App Store Connect API key when
+/// `NOTARY_KEY_PATH` and `NOTARY_KEY_ID` are set (with `NOTARY_ISSUER_ID`
+/// for a team key; an individual key has none), as on GitHub; otherwise a
+/// profile stored in the keychain, `NOTARY_PROFILE` (default "rustytext").
+fn notary_credentials() -> Vec<String> {
+    let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+    if let (Some(key), Some(id)) = (var("NOTARY_KEY_PATH"), var("NOTARY_KEY_ID")) {
+        let mut args = vec!["--key".to_owned(), key, "--key-id".to_owned(), id];
+        if let Some(issuer) = var("NOTARY_ISSUER_ID") {
+            args.extend(["--issuer".to_owned(), issuer]);
+        }
+        return args;
+    }
+    let profile = var("NOTARY_PROFILE").unwrap_or_else(|| "rustytext".to_owned());
+    vec!["--keychain-profile".to_owned(), profile]
+}
+
 /// Sign with the Developer ID certificate, have Apple notarize the app,
 /// staple the ticket, and zip the stapled app for distribution.
 fn sign_and_notarize(root: &Path, app: &Path) -> Result<()> {
     let identity = std::env::var("CODESIGN_IDENTITY")
         .unwrap_or_else(|_| "Developer ID Application".to_owned());
-    let profile = std::env::var("NOTARY_PROFILE").unwrap_or_else(|_| "rustytext".to_owned());
+    let credentials = notary_credentials();
     run(
         Command::new("codesign")
             .args(["--force", "--options", "runtime", "--timestamp", "--sign"])
@@ -205,7 +224,8 @@ fn sign_and_notarize(root: &Path, app: &Path) -> Result<()> {
         Command::new("xcrun")
             .args(["notarytool", "submit"])
             .arg(&zip)
-            .args(["--keychain-profile", &profile, "--wait"]),
+            .args(&credentials)
+            .arg("--wait"),
         "notarytool submit",
     )?;
     run(

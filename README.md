@@ -20,9 +20,7 @@ Ready-made builds are on the
 | `RustyDxf-linux-x64.tar.gz` | Linux, x86-64 |
 
 The macOS app in a release is signed with a Developer ID and notarized by
-Apple: unzip it and open it. (Builds from the GitHub workflow alone are only
-ad-hoc signed; macOS blocks those until you allow them in System Settings →
-Privacy & Security.)
+Apple: unzip it and open it.
 
 ## Build
 
@@ -79,6 +77,13 @@ and uploads three artifacts: a universal macOS app bundle, a Windows x64
 `rustydxf.exe` and a Linux x64 binary. Given a tag
 (`gh workflow run build.yml -f tag=v0.1.0`) it also publishes them as a GitHub
 release.
+
+The macOS app is signed with the Developer ID and notarized when the
+repository has these secrets: `MACOS_CERT_P12` (the certificate exported as
+`.p12`, base64), `MACOS_CERT_PASSWORD`, `NOTARY_KEY_P8` (an App Store Connect
+API key), `NOTARY_KEY_ID` and, for a team key, `NOTARY_ISSUER_ID`. Without
+them it is only ad-hoc signed, and macOS blocks it until it is allowed in
+System Settings → Privacy & Security.
 
 ## Usage
 

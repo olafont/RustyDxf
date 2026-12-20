@@ -21,14 +21,46 @@ jobs:
   macos:
     name: macOS (universal)
     runs-on: macos-latest
+    env:
+      # Sign with the Developer ID and notarize when the secrets are set
+      # (MACOS_CERT_P12, MACOS_CERT_PASSWORD, NOTARY_KEY_P8, NOTARY_KEY_ID,
+      # and NOTARY_ISSUER_ID for a team key); otherwise sign ad hoc.
+      NOTARIZE: ${{ secrets.MACOS_CERT_P12 != '' && secrets.NOTARY_KEY_P8 != '' }}
     steps:
       - uses: actions/checkout@v7
       - name: Add both macOS targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Test
         run: cargo test --workspace
+      - name: Load the Developer ID certificate and the notary key
+        if: env.NOTARIZE == 'true'
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 24)"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          printf '%s' "$KEY_P8" > "$RUNNER_TEMP/notary.p8"
+          security find-identity -v -p codesigning "$KEYCHAIN"
       - name: Build the universal app bundle
-        run: cargo xtask bundle --universal
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          if [ "$NOTARIZE" = true ]; then
+            NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8" cargo xtask bundle --universal --notarize
+          else
+            cargo xtask bundle --universal
+          fi
       - name: Check architectures
         run: lipo -archs dist/RustyDxf.app/Contents/MacOS/rustydxf
       - name: Package
@@ -42,6 +74,11 @@ jobs:
           name: RustyDxf-macos-universal
           path: dist/RustyDxf-macos-universal.zip
           if-no-files-found: error
+      - name: Remove the signing keychain and the notary key
+        if: always() && env.NOTARIZE == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/notary.p8"
 
   windows:
     name: Windows (x64)
