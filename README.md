@@ -16,6 +16,7 @@ Ready-made builds are on the
 | File | For |
 |---|---|
 | `RustyDxf-macos-universal.zip` | macOS, Apple silicon and Intel |
+| `RustyDxf-macos-arm64.zip` | macOS, Apple silicon only (smaller; some releases have only this one) |
 | `RustyDxf-windows-x64.zip` | Windows, 64-bit |
 | `RustyDxf-linux-x64.tar.gz` | Linux, x86-64 |
 

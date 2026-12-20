@@ -3007,7 +3007,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustydxf"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "rustydxf-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytemuck",
  "dxf",
@@ -4543,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "png",
